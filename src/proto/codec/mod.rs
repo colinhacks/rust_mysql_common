@@ -18,7 +18,6 @@ use std::{
     cmp::{max, min},
     io, mem,
     num::NonZeroUsize,
-    ptr::slice_from_raw_parts_mut,
 };
 
 use self::error::PacketCodecError;
@@ -96,12 +95,14 @@ fn compress_with(
             };
 
         match compressed_len {
-            Some(compressed_len) => unsafe {
+            Some(compressed_len) => {
                 dst.put_uint_le(compressed_len as u64, 3);
                 dst.put_u8(seq_id);
                 dst.put_uint_le(chunk.len() as u64, 3);
-                dst.advance_mut(compressed_len);
-            },
+                // SAFETY: `deflate_into` initialized `compressed_len` bytes in
+                // the spare capacity that follows the 7-byte header.
+                unsafe { dst.advance_mut(compressed_len) };
+            }
             None => {
                 dst.put_uint_le(chunk.len() as u64, 3);
                 dst.put_u8(seq_id);
@@ -129,15 +130,10 @@ fn deflate_into(
     dst: &mut BytesMut,
 ) -> io::Result<Option<usize>> {
     deflater.reset();
-    let dst_buf = &mut dst.chunk_mut()[7..7 + chunk.len()];
-    let status = unsafe {
-        deflater.compress(
-            chunk,
-            &mut *slice_from_raw_parts_mut(dst_buf.as_mut_ptr(), dst_buf.len()),
-            FlushCompress::Finish,
-        )
-    }
-    .map_err(io::Error::other)?;
+    let dst_buf = &mut dst.spare_capacity_mut()[7..7 + chunk.len()];
+    let status = deflater
+        .compress_uninit(chunk, dst_buf, FlushCompress::Finish)
+        .map_err(io::Error::other)?;
 
     let compressed_len = deflater.total_out() as usize;
     if status == Status::StreamEnd && compressed_len < chunk.len() {
@@ -156,15 +152,10 @@ fn inflate_into(
 ) -> io::Result<()> {
     inflater.reset(true);
     dst.reserve(plain_len);
-    let dst_buf = &mut dst.chunk_mut()[..plain_len];
-    let status = unsafe {
-        inflater.decompress(
-            compressed,
-            &mut *slice_from_raw_parts_mut(dst_buf.as_mut_ptr(), dst_buf.len()),
-            FlushDecompress::Finish,
-        )
-    }
-    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    let dst_buf = &mut dst.spare_capacity_mut()[..plain_len];
+    let status = inflater
+        .decompress_uninit(compressed, dst_buf, FlushDecompress::Finish)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
     if status != Status::StreamEnd || inflater.total_out() != plain_len as u64 {
         return Err(io::Error::new(
@@ -172,6 +163,8 @@ fn inflate_into(
             "compressed packet does not inflate to its declared length",
         ));
     }
+    // SAFETY: `decompress_uninit` returned `StreamEnd` and reported exactly
+    // `plain_len` initialized bytes of output.
     unsafe { dst.advance_mut(plain_len) };
     Ok(())
 }
